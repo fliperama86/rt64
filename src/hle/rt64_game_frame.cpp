@@ -581,6 +581,46 @@ namespace RT64 {
         const RigidBody *prevRigidBody;
         const hlslpp::float4x4 &firstCurViewProj = firstCurWorkload.drawData.viewProjTransforms[firstCurProj.transformsIndex];
         const hlslpp::float4x4 &firstPrevViewProj = firstPrevWorkload.drawData.viewProjTransforms[firstPrevProj.transformsIndex];
+#if defined(LOD_FIX_RT64_NO_2D_INTERPOLATION) && !defined(LOD_FIX_RT64_2D_PAIRING)
+        // 2D interfaces are assembled from separate pieces that must stay aligned. Blending moves some of them and not
+        // others, which deforms menus as they open, so their transforms are drawn as the game submitted them.
+        if (firstCurProj.type == Projection::Type::Orthographic) {
+            transformCheckSet.clear();
+        }
+#endif
+
+        const bool flatScene = (firstCurProj.type == Projection::Type::Orthographic);
+#ifdef LOD_FIX_RT64_2D_PAIRING
+        // 2D interfaces are built from small identical quads that only differ by texture, and the score alone swaps them.
+        // Collect the textures each transform draws with, so pairs can be required to match.
+        auto texturesByTransform = [&](const std::multimap<uint64_t, GameCallMap> &calls, const GameScene &scene) {
+            std::map<uint32_t, uint64_t> textures;
+            for (const auto &it : calls) {
+                const GameIndices::Projection &indices = scene.projections[it.second.sceneProjIndex];
+                const Workload &workload = workloadQueue.workloads[indices.workloadIndex];
+                const GameCall &call = workload.fbPairs[indices.fbPairIndex].projections[indices.projectionIndex].gameCalls[it.second.callIndex];
+                uint64_t texture = 0;
+                for (uint32_t t = 0; t < call.callDesc.tileCount; t++) {
+                    texture = texture * 31 + workload.drawData.callTiles[call.callDesc.tileIndex + t].tmemHashOrID;
+                }
+
+                for (uint32_t m = call.callDesc.minWorldMatrix; m <= call.callDesc.maxWorldMatrix; m++) {
+                    // Order independent, as the multimap does not keep submission order.
+                    textures[m] += texture;
+                }
+            }
+
+            return textures;
+        };
+
+        std::map<uint32_t, uint64_t> curTransformTextures;
+        std::map<uint32_t, uint64_t> prevTransformTextures;
+        if (flatScene) {
+            curTransformTextures = texturesByTransform(curCallHashMap, curScene);
+            prevTransformTextures = texturesByTransform(prevCallHashMap, prevScene);
+        }
+#endif
+
         for (const IndexPair &indices : transformCheckSet) {
             const hlslpp::float4x4 &curTransform = firstCurWorkload.drawData.worldTransforms[indices.first];
             const hlslpp::float4x4 &prevTransform = firstPrevWorkload.drawData.worldTransforms[indices.second];
@@ -615,6 +655,14 @@ namespace RT64 {
                 }
 #endif
 
+#ifdef LOD_FIX_RT64_2D_PAIRING
+                // In 2D, a different texture means either another piece of the interface, or a picture made for this
+                // frame's shape (the see-through menu box). Neither can be blended: draw it as the game submitted it.
+                if (flatScene && (curTransformTextures[indices.first] != prevTransformTextures[indices.second])) {
+                    continue;
+                }
+#endif
+
                 matchCandidates.emplace_back(indices.first, indices.second, difference);
             }
         }
@@ -630,7 +678,7 @@ namespace RT64 {
                 continue;
             }
 
-            matchTransform(firstCurWorkload, firstPrevWorkload, firstCurWorkloadMap, firstPrevWorkloadMap, candidate.curIndex, candidate.prevIndex, modifiedBuffers);
+            matchTransform(firstCurWorkload, firstPrevWorkload, firstCurWorkloadMap, firstPrevWorkloadMap, candidate.curIndex, candidate.prevIndex, modifiedBuffers, flatScene);
         }
 
         if (!modifiedBuffers.empty()) {
@@ -736,7 +784,7 @@ namespace RT64 {
         }
     }
 
-    void GameFrame::matchTransform(Workload &curWorkload, const Workload &prevWorkload, GameFrameMap::WorkloadMap &curWorkloadMap, const GameFrameMap::WorkloadMap *prevWorkloadMap, uint32_t curTransformIndex, uint32_t prevTransformIndex, ModifiedBuffers &modifiedBuffers) {
+    void GameFrame::matchTransform(Workload &curWorkload, const Workload &prevWorkload, GameFrameMap::WorkloadMap &curWorkloadMap, const GameFrameMap::WorkloadMap *prevWorkloadMap, uint32_t curTransformIndex, uint32_t prevTransformIndex, ModifiedBuffers &modifiedBuffers, bool flatScene) {
         GameFrameMap::TransformMap &curTransformMap = curWorkloadMap.transforms[curTransformIndex];
         if (prevWorkloadMap != nullptr) {
             curTransformMap.rigidBody = prevWorkloadMap->transforms[prevTransformIndex].rigidBody;
@@ -745,7 +793,15 @@ namespace RT64 {
         const hlslpp::float4x4 &curTransform = curWorkload.drawData.worldTransforms[curTransformIndex];
         const hlslpp::float4x4 &prevTransform = prevWorkload.drawData.worldTransforms[prevTransformIndex];
         const uint32_t curGroupIndex = curWorkload.drawData.worldTransformGroups[curTransformIndex];
-        const TransformGroup &curGroup = curWorkload.drawData.transformGroups[curGroupIndex];
+        TransformGroup curGroup = curWorkload.drawData.transformGroups[curGroupIndex];
+#ifdef LOD_FIX_RT64_2D_PAIRING
+        // Every 2D piece must be blended the same way: positions even when they start moving from rest, and vertices
+        // for pieces that change shape. Otherwise the parts of a menu drift apart.
+        if (flatScene) {
+            curGroup.positionInterpolation = G_EX_COMPONENT_INTERPOLATE;
+            curGroup.vertexInterpolation = G_EX_COMPONENT_INTERPOLATE;
+        }
+#endif
         curTransformMap.rigidBody.updateLinear(prevTransform, curTransform, curGroup.positionInterpolation);
         curTransformMap.rigidBody.updateAngular(prevTransform, curTransform, curGroup.rotationInterpolation, curGroup.scaleInterpolation, curGroup.skewInterpolation);
         curTransformMap.rigidBody.updatePerspective(prevTransform, curTransform, curGroup.perspectiveInterpolation);
