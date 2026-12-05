@@ -588,7 +588,34 @@ namespace RT64 {
 
             TransformMatchResult matchResult = computeTransformMatch(curTransform, firstCurViewProj, prevTransform, firstPrevViewProj, prevRigidBody);
             if (matchResult.valid) {
-                matchCandidates.emplace_back(indices.first, indices.second, matchResult.computeDifference());
+                float difference = matchResult.computeDifference();
+
+#ifdef LOD_FIX_RT64_STABLE_TRANSFORM_MATCH
+                // Never pair objects with different vertex counts: they are not the same object.
+                const uint32_t curCount = firstCurWorkload.drawData.worldTransformVertexCount(indices.first);
+                const uint32_t prevCount = firstPrevWorkload.drawData.worldTransformVertexCount(indices.second);
+                if (curCount != prevCount) {
+                    continue;
+                }
+
+                // An unchanged object must be paired with itself first. Its screen space term can be huge when its
+                // origin is near or behind the camera plane, which lets an unrelated object take its place.
+                bool unchanged = hlslpp::all(curTransform[0] == prevTransform[0]) && hlslpp::all(curTransform[1] == prevTransform[1]) &&
+                    hlslpp::all(curTransform[2] == prevTransform[2]) && hlslpp::all(curTransform[3] == prevTransform[3]);
+
+                if (unchanged && (curCount > 0)) {
+                    const uint32_t curBase = firstCurWorkload.drawData.worldTransformVertexIndices[indices.first];
+                    const uint32_t prevBase = firstPrevWorkload.drawData.worldTransformVertexIndices[indices.second];
+                    unchanged = XXH3_64bits(&firstCurWorkload.drawData.posFloats[curBase * 3], curCount * 3 * sizeof(float)) ==
+                        XXH3_64bits(&firstPrevWorkload.drawData.posFloats[prevBase * 3], prevCount * 3 * sizeof(float));
+                }
+
+                if (unchanged) {
+                    difference = -1.0f;
+                }
+#endif
+
+                matchCandidates.emplace_back(indices.first, indices.second, difference);
             }
         }
 
